@@ -45,7 +45,7 @@ class CueIntervalTree {
     }
 
     /**
-     * Adds a cue to the interval tree.
+     * Adds a cue to the interval tree.<br>
      * Duplicates (according to {@link _compareCues}) are discarded.
      *
      * @param {TextTrackCue} cue - The cue to add
@@ -140,7 +140,7 @@ class CueIntervalTree {
     // Private methods
 
     /**
-     * Compares two cues for ordering and equality.
+     * Compares two cues for ordering and equality.<br>
      * Returns negative if a < b, positive if a > b, 0 if equal.
      *
      * @param {TextTrackCue} cue1 - First cue
@@ -159,18 +159,34 @@ class CueIntervalTree {
             return cue1.endTime - cue2.endTime;
         }
 
-        // Finally compare by text content
-        if (typeof VTTCue !== 'undefined' && cue1 instanceof VTTCue && cue2 instanceof VTTCue) {
-            return cue1.text.localeCompare(cue2.text);
+        // Compare by text content
+        const textComparison = (cue1.text || '').localeCompare(cue2.text || '');
+        if (textComparison !== 0) {
+            return textComparison;
         }
 
-        // For non-VTTCue objects, compare by text property if available
-        if (cue1.text && cue2.text) {
-            return cue1.text.localeCompare(cue2.text);
+        // IMSC/TTML cues carry their content in isd with an empty text;
+        // distinct captions at identical timing must not be treated as
+        // duplicates. Stringify only runs when timing and text already match.
+        if (cue1.isd || cue2.isd) {
+            const isdComparison = JSON.stringify(cue1.isd || null).localeCompare(JSON.stringify(cue2.isd || null));
+            if (isdComparison !== 0) {
+                return isdComparison;
+            }
         }
 
-        // If no text property, consider them equal if timing matches
-        return 0;
+        // CEA-608 (and other) HTML cues carry their rendered content in a DOM
+        // node (cueHTMLElement) and have an empty VTTCue text. Compare position
+        // (the element's own cssText holds the region placement) plus visible
+        // text, so the two rows of one 608 screen stay distinct while a
+        // re-parsed duplicate of the same caption still deduplicates. The
+        // element id / cueID is deliberately NOT compared: it embeds a
+        // monotonically increasing counter that differs on every re-parse of
+        // the same segment. The inner wrapper's style is also excluded because
+        // _scaleCue mutates it on activation.
+        const key1 = cue1.cueHTMLElement ? cue1.cueHTMLElement.style.cssText + '|' + cue1.cueHTMLElement.textContent : '';
+        const key2 = cue2.cueHTMLElement ? cue2.cueHTMLElement.style.cssText + '|' + cue2.cueHTMLElement.textContent : '';
+        return key1.localeCompare(key2);
     }
 
     /**
@@ -186,12 +202,12 @@ class CueIntervalTree {
     }
 
     /**
-     * Inserts a node into the tree and returns the new root and a flag indicating whether it was inserted.
+     * Inserts a node into the tree and returns the new root and a flag indicating whether it was inserted.<br>
      * Duplicated cues are not inserted.
      *
      * @param {IntervalTreeNode} newNode - Node to insert
      * @param {IntervalTreeNode|null} subTree - Current subtree root
-     * @returns {[IntervalTreeNode, boolean]} Tuple containing [newRoot, inserted]
+     * @returns {Array} Tuple containing [newRoot, inserted]
      * @private
      */
     _insert(newNode, subTree) {
@@ -200,48 +216,51 @@ class CueIntervalTree {
         }
 
         const comparison = this._compareIntervals(newNode, subTree);
+        let inserted;
         if (comparison < 0) {
-            const [newLeft] = this._insert(newNode, subTree.left);
-            subTree.left = newLeft;
+            [subTree.left, inserted] = this._insert(newNode, subTree.left);
         } else if (comparison > 0) {
-            const [newRight] = this._insert(newNode, subTree.right);
-            subTree.right = newRight;
+            [subTree.right, inserted] = this._insert(newNode, subTree.right);
         } else {
             // duplicate cue -> do not insert
             return [subTree, false];
         }
+        if (!inserted) {
+            return [subTree, false];
+        }
 
-        // Update height and maxEnd
-        subTree.height = 1 + Math.max(
-            this._getHeight(subTree.left),
-            this._getHeight(subTree.right)
-        );
-        subTree.maxEnd = Math.max(subTree.maxEnd, newNode.maxEnd);
+        this._updateNode(subTree);
+        return [this._rebalance(subTree), true];
+    }
 
-        // Check balance and rotate if needed
-        const balance = this._getBalance(subTree);
+    /**
+     * Restores the AVL balance of a node whose subtrees differ in height by up to two.<br>
+     * The rotation is chosen from the balance of the heavier child, so it is also correct after a removal.
+     *
+     * @param {IntervalTreeNode} node - Node with updated height and maxEnd
+     * @returns {IntervalTreeNode} New root of the subtree
+     * @private
+     */
+    _rebalance(node) {
+        const balance = this._getBalance(node);
 
         // Left heavy
         if (balance > 1) {
-            if (this._compareIntervals(newNode, subTree.left) < 0) {
-                return [this._rightRotate(subTree), true];
-            } else {
-                subTree.left = this._leftRotate(subTree.left);
-                return [this._rightRotate(subTree), true];
+            if (this._getBalance(node.left) < 0) {
+                node.left = this._leftRotate(node.left);
             }
+            return this._rightRotate(node);
         }
 
         // Right heavy
         if (balance < -1) {
-            if (this._compareIntervals(newNode, subTree.right) > 0) {
-                return [this._leftRotate(subTree), true];
-            } else {
-                subTree.right = this._rightRotate(subTree.right);
-                return [this._leftRotate(subTree), true];
+            if (this._getBalance(node.right) > 0) {
+                node.right = this._rightRotate(node.right);
             }
+            return this._leftRotate(node);
         }
 
-        return [subTree, true];
+        return node;
     }
 
     /**
@@ -417,7 +436,7 @@ class CueIntervalTree {
      *
      * @param {TextTrackCue} cue - The cue to remove
      * @param {IntervalTreeNode|null} node - Current subtree root
-     * @returns {[IntervalTreeNode|null, boolean]} Tuple containing [newRoot, removed]
+     * @returns {Array} Tuple containing [newRoot, removed]
      * @private
      */
     _remove(cue, node) {
@@ -431,18 +450,20 @@ class CueIntervalTree {
             // Cue is in left subtree
             const [newLeft, removed] = this._remove(cue, node.left);
             node.left = newLeft;
-            if (removed) {
-                this._updateNode(node);
+            if (!removed) {
+                return [node, false];
             }
-            return [node, removed];
+            this._updateNode(node);
+            return [this._rebalance(node), true];
         } else if (comparison > 0) {
             // Cue is in right subtree
             const [newRight, removed] = this._remove(cue, node.right);
             node.right = newRight;
-            if (removed) {
-                this._updateNode(node);
+            if (!removed) {
+                return [node, false];
             }
-            return [node, removed];
+            this._updateNode(node);
+            return [this._rebalance(node), true];
         } else {
             // Found the cue to remove
             if (!node.left && !node.right) {
@@ -466,7 +487,7 @@ class CueIntervalTree {
                 node.right = newRight;
 
                 this._updateNode(node);
-                return [node, true];
+                return [this._rebalance(node), true];
             }
         }
     }
